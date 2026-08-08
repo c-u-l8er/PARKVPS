@@ -391,12 +391,47 @@ Two gotchas worth keeping:
   Writing it the intuitive way produces a full-width bar 62 px tall, which looks
   exactly like the `vertical` keyword being ignored — and isn't: tint2 read the
   orientation, swapped the pair, and did what it was told.
-- A **display manager** is possible: `sddm` is packaged for FreeBSD (4.9 MiB
-  itself) but pulls `qt6-base` + `qt6-declarative` and `consolekit2`. Its
-  greeters are QML, so a genuinely animated cockpit login is on the table. Not
-  built: the Qt6 dependency is a large jump on an image that is already 4.9 GB,
-  and it is a deliberate choice rather than a default. `lightdm` +
-  `lightdm-gtk-greeter` is the ~1.7 MiB alternative.
+#### SDDM — the greeter is the cockpit too
+
+Built and working. `DISPLAY_MANAGER="sddm"` in the flavour config; leaving it
+empty goes back to autologin-into-startx, and `build-image.sh` sets up exactly
+one of the two, never both — they would fight over `ttyv0` and the symptom is a
+screen flickering between a greeter and a shell.
+
+The greeter is a **QML theme of our own** (`themes/parkbsd/Main.qml`): the road
+behind, an amber `PARKBSD` over the machine's own hostname, cyan-focused USER
+and KEY fields, and an **IGNITION** button. Deliberately **QtQuick only** — no
+`QtQuick.Controls`, no `SddmComponents`. A greeter whose imports fail shows a
+blank screen with no way in, and the only trace is a log inside a machine you
+now cannot log into.
+
+Cost: **127 packages, ~966 MiB** (`qt6-base`, `qt6-declarative`, `consolekit2`),
+which is why `ROOT_SIZE` is 9g and the image is 5.16 GB.
+
+Three things bit, all silent:
+
+- **`QtVersion=6` in `metadata.desktop` is load-bearing.** Without it SDDM 0.21
+  assumes the Qt5 greeter, looks for `/usr/local/bin/sddm-greeter`, does not
+  find it (the package ships `sddm-greeter-qt6`) and **falls back to its default
+  theme**. It looks exactly like the theme name being wrong in `sddm.conf`. The
+  one line that says otherwise is in `/var/log/sddm.log`.
+- **The icewm package ships three xsession entries of its own** —
+  `icewm-session.desktop`, `icewm.desktop`, `xinitrc.desktop` — and a greeter
+  picks among them by sort order. SDDM launched `icewm-session` directly, so
+  the tint2 panel never started: a desktop that comes up looking almost right,
+  missing only the part that makes it ours. The build now removes them, because
+  an image that ships one desktop should offer one session.
+- **A greeter needs somebody to greet.** Root is refused for graphical login and
+  the nuageinit user has a locked password, so the image carries a real desktop
+  user — `driver` / `driver`, set in the flavour config.
+
+`lightdm` + `lightdm-gtk-greeter` remains the ~1.7 MiB alternative if the Qt6
+weight is ever unwelcome.
+
+> **The `driver` password is in the config file, in the clear.** It is
+> defensible only because these guests are reachable through a unix socket on
+> one machine, and root already has an empty password on a `secure` console.
+> Change it before anything here listens on a real address.
 
 #### Browser
 

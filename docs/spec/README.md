@@ -15,15 +15,22 @@ was built and what was measured.
 
 ```
 vpsd/vps.py           the instance supervisor (Python stdlib only, no root)
+vpsd/api.py           HTTP API, serial-console broker, VNC WebSocket proxy
 vpsd/fetch_base.sh    download + SHA512-verify + expand a FreeBSD base image
-distro/parkbsd.conf   THE DISTRO DEFINITION — package set, services, identity
-distro/build-image.sh image assembler; runs inside a FreeBSD builder VM
-distro/make.sh        one-command build: push → assemble → stream back → register
+vpsd/web/             the fleet UI, the terminal, and the framebuffer viewer
 var/                  images, per-instance overlays, seeds, sockets, logs (gitignored)
 ```
 
-Two layers, deliberately separate: **vpsd runs machines**, **distro makes the
-thing they run**. Neither imports the other.
+**The distro moved out.** T&R — Travel & RRABBIT — is everything that used to be
+`distro/`, and is now its own repo:
+<https://github.com/c-u-l8er/travel-and-rrabbit>. It stopped being a detail of
+this hypervisor and became a thing in its own right.
+
+The seam was already here: **vpsd runs machines, the distro makes the thing they
+run**, and neither imports the other. Sections 3, 4 and the FreeBSD-specific
+findings below are kept because they are the record of how these images came to
+exist and of what this supervisor had to accommodate — but the authoritative
+copy of the distro's own documentation now lives in that repo's README.
 
 ---
 
@@ -133,9 +140,9 @@ package is `FreeBSD-ssh`, **not** `FreeBSD-openssh`.
 
 ## 4. The distro
 
-`distro/parkbsd.conf` **is** the distro — package set, enabled services,
+`../travel-and-rrabbit/tandr.conf` **is** the distro — package set, enabled services,
 identity, image geometry. `build-image.sh` is mechanism and should not need
-editing to produce a different flavour. An operator `distro/overlay/` tree is
+editing to produce a different flavour. An operator `../travel-and-rrabbit/overlay/` tree is
 copied over the staged root last, so local changes never require editing the
 script.
 
@@ -161,14 +168,14 @@ Choices worth stating:
 Build it:
 
 ```bash
-./distro/make.sh builder
+../travel-and-rrabbit/make.sh builder
 ```
 
 ---
 
 ## 5. Measured results
 
-| | stock FreeBSD 15.1 cloud image | PARKBSD 0.1 |
+| | stock FreeBSD 15.1 cloud image | T&R 0.1 |
 |---|---|---|
 | golden image on disk | 2.51 GiB | **363 MiB** |
 | packages installed | 504 | **50** |
@@ -284,7 +291,7 @@ to fit, never reflow/resize.** A serial line has no in-band resize, and a plain
 VGA has no guest agent to receive a resize request, so a viewer that claimed to
 change the guest's geometry would be lying.
 
-`distro/parkbsd-desktop.conf` is the graphical flavour — a **separate config,
+`../travel-and-rrabbit/tandr-desktop.conf` is the graphical flavour — a **separate config,
 not a flag**, because the whole point of the server image is that an instance
 costs 51 MB. It autologins root on `ttyv0` only (via its own `Pc-autologin`
 gettytab entry, so the serial console keeps a normal login) and starts X from
@@ -366,7 +373,7 @@ eyeballed: `--acc #F2C14E` amber, `--cool #2DE2E6` cyan, `--rim #C8862A` bronze,
 `--warn #FF5A3C`, on `#03040a` with `#f3ead4` text. Amber is the focused window,
 the way the lit gauge is the one currently reading.
 
-Everything lives in `distro/overlay-desktop/`, named by `OVERLAY_DIR` in the
+Everything lives in `../travel-and-rrabbit/overlay-desktop/`, named by `OVERLAY_DIR` in the
 flavour config so none of it can land in the server image, which has no X to
 theme.
 
@@ -399,7 +406,7 @@ one of the two, never both — they would fight over `ttyv0` and the symptom is 
 screen flickering between a greeter and a shell.
 
 The greeter is a **QML theme of our own** (`themes/parkbsd/Main.qml`): the road
-behind, an amber `PARKBSD` over the machine's own hostname, cyan-focused USER
+behind, an amber `T&R` over the machine's own hostname, cyan-focused USER
 and KEY fields, and an **IGNITION** button. Deliberately **QtQuick only** — no
 `QtQuick.Controls`, no `SddmComponents`. A greeter whose imports fail shows a
 blank screen with no way in, and the only trace is a log inside a machine you
@@ -485,7 +492,7 @@ answer it would have got. Verified: `stty size` → `24 80`.
   create time; there is no `vps.py set`.
 - **`vpsd` has no test suite.** Everything above was verified by running it,
   which is not the same thing. `strip_queries` is the only unit-tested piece.
-- **PARKBSD's root has an empty password and `ttyu0` is marked `secure`**, so
+- **T&R's root has an empty password and `ttyu0` is marked `secure`**, so
   anyone who can reach the console socket is root without authenticating. That
   is fine while every instance is reachable only through a unix socket on this
   machine, and is exactly wrong the moment one is exposed. It is a decision, not
@@ -497,6 +504,6 @@ answer it would have got. Verified: `stty size` → `24 80`.
 - **RAVIO's changes are uncommitted on purpose.** That tree had ~3,200
   uncommitted lines from other work when this landed, and committing would have
   swept up someone else's in-progress changes.
-- **The name `PARKBSD` is a placeholder.** Rename it in `parkbsd.conf` and the
+- **The name `T&R` is a placeholder.** Rename it in `tandr.conf` and the
   image, hostname, MOTD and artifact name all follow.
 - **The golden image is built from `quarterly`**, not `latest`.

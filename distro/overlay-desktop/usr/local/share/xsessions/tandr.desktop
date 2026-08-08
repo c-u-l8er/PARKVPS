@@ -1,6 +1,0 @@
-[Desktop Entry]
-Type=XSession
-Name=T&R cockpit
-Comment=icewm with the vertical tint2 panel
-Exec=/usr/local/bin/tandr-session
-TryExec=/usr/local/bin/icewm-session

@@ -344,6 +344,60 @@ modifier, so "Escape while CapsLock is on" silently steals Escape from vi for as
 long as the light is on and the browser cannot show you that it is.
 `RELEASE_ON_CAPSLOCK` in `desktop.html` turns it on anyway — one line.
 
+#### Sound
+
+Guest audio is wired to the host through an `intel-hda` + `hda-duplex` pair on a
+detected `-audiodev`. Two things to know:
+
+- **It comes out of the host's speakers, not the browser.** VNC has no audio
+  channel and neither does a serial console. A machine's sound arrives the way a
+  machine on your desk would.
+- **QEMU's audio drivers are separate packages.** A stock Arch `qemu-base`
+  offers only `none`, `spice` and `wav`, and naming a driver that is not
+  installed makes QEMU *refuse to start* — so the backend is probed from
+  `-audiodev help` at run time and simply omitted when there is none. Install
+  `qemu-audio-pipewire` and restart an instance; nothing here needs editing.
+  `vps.py doctor` reports which backend it found, or the command to get one.
+
+#### Theming — the cockpit
+
+The desktop uses RAVIO's own palette, read out of `world/index.html` rather than
+eyeballed: `--acc #F2C14E` amber, `--cool #2DE2E6` cyan, `--rim #C8862A` bronze,
+`--warn #FF5A3C`, on `#03040a` with `#f3ead4` text. Amber is the focused window,
+the way the lit gauge is the one currently reading.
+
+Everything lives in `distro/overlay-desktop/`, named by `OVERLAY_DIR` in the
+flavour config so none of it can land in the server image, which has no X to
+theme.
+
+- **Wallpaper** is `banner.jpg` from the c-u-l8er.link header — the checkerboard
+  planet with the roads — fill-cropped from its native 1254×1254 square to the
+  guest's 1280×800 and taken down 14% in brightness so window text reads over
+  it. Set by icewm, with `xwallpaper` in `.xinitrc` as a fallback because
+  icewm's image support depends on how it was built and a black desktop looks
+  broken rather than unconfigured.
+- **The panel is vertical, down the left**, which icewm cannot do — its taskbar
+  is horizontal only. So icewm's taskbar is off and **tint2** provides the panel
+  while icewm stays the window manager.
+- **Colours are in a THEME, not in `preferences`.** A loaded theme's colours
+  override the preferences file, so setting them there does nothing and reads as
+  "icewm ignored my config". They live in `themes/parkbsd/default.theme`, and
+  `preferences` says so rather than duplicating them.
+
+Two gotchas worth keeping:
+
+- **`panel_size` is `width height` for a horizontal tint2 panel and SWAPPED for
+  a vertical one.** A 62 px full-height column is `100% 62`, not `62 100%`.
+  Writing it the intuitive way produces a full-width bar 62 px tall, which looks
+  exactly like the `vertical` keyword being ignored — and isn't: tint2 read the
+  orientation, swapped the pair, and did what it was told.
+- A **display manager** is possible: `sddm` is packaged for FreeBSD (4.9 MiB
+  itself) but pulls `qt6-base` + `qt6-declarative` and `consolekit2`. Its
+  greeters are QML, so a genuinely animated cockpit login is on the table. Not
+  built: the Qt6 dependency is a large jump on an image that is already 4.9 GB,
+  and it is a deliberate choice rather than a default. `lightdm` +
+  `lightdm-gtk-greeter` is the ~1.7 MiB alternative.
+
 #### Browser
 
 Firefox is in the image and renders real sites, video included. Lighter swaps

@@ -387,6 +387,7 @@ def create(name: str, golden: str, memory: int = 2048, vcpus: int = 2,
         "disk": str(overlay),
         "disk_size": disk,
         "graphics": graphics,
+        "audio": True,
         "memory_mb": memory,
         "vcpus": vcpus,
         "user": user,
@@ -398,6 +399,50 @@ def create(name: str, golden: str, memory: int = 2048, vcpus: int = 2,
     save(rec)
     build_seed(rec)
     return rec
+
+
+_AUDIO_PREF = ("pipewire", "pa", "alsa", "sdl", "oss")
+_audio_backend_cache: list[str | None] = []
+
+
+def audio_backend() -> str | None:
+    """Pick a host audio backend QEMU can actually use, or None.
+
+    QEMU's audio drivers are SEPARATE PACKAGES on Arch (qemu-audio-pipewire,
+    -pa, -alsa, ...). A stock qemu-base offers only `none`, `spice` and `wav`,
+    and naming a driver that is not installed makes QEMU refuse to start -- so
+    an unconditional `-audiodev pipewire` would turn "no sound" into "no VM".
+
+    Probed once per process from `-audiodev help`, so installing the package
+    and restarting an instance is all it takes; nothing here needs editing.
+    """
+    if _audio_backend_cache:
+        return _audio_backend_cache[0]
+    have: set[str] = set()
+    with contextlib.suppress(Exception):
+        out = subprocess.run(["qemu-system-x86_64", "-audiodev", "help"],
+                             capture_output=True, text=True, timeout=10)
+        have = {ln.strip() for ln in out.stdout.splitlines() if ln.strip()}
+    pick = next((d for d in _AUDIO_PREF if d in have), None)
+    _audio_backend_cache.append(pick)
+    return pick
+
+
+def _audio_argv(rec: dict) -> list[str]:
+    """An HDA codec wired to the host, when the host can take it.
+
+    Note this puts guest audio on the HOST's speakers, not into the browser:
+    VNC has no audio channel at all, and neither does the serial console. A
+    machine's sound arrives the way a machine on your desk would.
+    """
+    if not rec.get("audio", True):
+        return []
+    dev = audio_backend()
+    if dev is None:
+        return []
+    return ["-audiodev", f"{dev},id=snd0",
+            "-device", "intel-hda",
+            "-device", "hda-duplex,audiodev=snd0"]
 
 
 def _graphics_argv(rec: dict) -> list[str]:
@@ -468,7 +513,7 @@ def _qemu_argv(rec: dict) -> list[str]:
         "-device", "virtio-net-pci,netdev=n0",
         "-device", "virtio-rng-pci",
         "-device", "virtio-balloon-pci",
-    ] + _graphics_argv(rec) + [
+    ] + _graphics_argv(rec) + _audio_argv(rec) + [
         # Two consoles on purpose: the serial socket is what an agent drives and
         # what RAVIO will stream as text; VNC is the framebuffer a human tabs to.
         # logfile= records the console to disk as well as offering the socket.
@@ -629,6 +674,7 @@ def status(name: str) -> dict:
         "vcpus": rec["vcpus"],
         "golden": rec["golden"],
         "graphics": rec.get("graphics", "none"),
+        "audio": audio_backend() if rec.get("audio", True) else None,
         "uptime_s": round(time.time() - rec["started"]) if running and rec.get("started") else 0,
     }
     if running:
@@ -659,6 +705,16 @@ def cmd_doctor(_args) -> int:
             print(f"{label:<22} OK  {_first_existing(cands, label)}")
         except VpsError as e:
             print(f"{label:<22} FAIL  {e}"); ok = False
+    snd = audio_backend()
+    if snd:
+        print(f"{'audio':<22} OK  {snd}")
+    else:
+        # Not a failure: a headless fleet does not need sound. But it is the
+        # single most confusing absence, because the guest sees a working sound
+        # card either way and only the host end is missing.
+        print(f"{'audio':<22} none — guests get no sound on the host speakers.")
+        print(f"{'':<22} QEMU's audio drivers are separate packages; install one:")
+        print(f"{'':<22}   sudo pacman -S qemu-audio-pipewire")
     golds = sorted(p.name for p in IMAGES.glob("*.qcow2")) if IMAGES.is_dir() else []
     print(f"{'golden images':<22} {', '.join(golds) if golds else 'none yet'}")
     return 0 if ok else 1

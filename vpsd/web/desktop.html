@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>desktop</title>
+<style>
+  :root { --cool:#7fd4ff; --dim:#8aa0b4; }
+  html, body { margin:0; height:100%; background:#05070e; color:var(--dim);
+               font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #wrap { position:absolute; inset:0; display:flex; flex-direction:column; }
+  #bar { flex:0 0 auto; display:flex; align-items:center; gap:10px;
+         padding:5px 10px; border-bottom:1px solid #16202e; background:#080d17; }
+  #bar b { color:var(--cool); font-weight:600; letter-spacing:.04em; }
+  #state { margin-left:auto; }
+  .dot { display:inline-block; width:7px; height:7px; border-radius:50%;
+         background:#43506b; margin-right:5px; vertical-align:middle; }
+  .dot.on { background:#5ad07a; } .dot.err { background:#e06c5c; }
+  button { font:inherit; color:var(--dim); background:transparent; cursor:pointer;
+           border:1px solid #24344a; border-radius:5px; padding:2px 8px; }
+  button:hover { border-color:var(--cool); color:var(--cool); }
+  #screen { flex:1 1 auto; position:relative; overflow:hidden; background:#000; }
+  #note { position:absolute; inset:0; display:flex; align-items:center;
+          justify-content:center; text-align:center; padding:24px;
+          color:#5c6580; line-height:1.7; }
+</style>
+
+<div id="wrap">
+  <div id="bar">
+    <b id="name">—</b>
+    <span id="meta"></span>
+    <button id="cad" title="send ctrl-alt-delete">C·A·D</button>
+    <span id="state"><span class="dot" id="dot"></span><span id="stext">connecting</span></span>
+  </div>
+  <div id="screen"><div id="note">connecting to the framebuffer…</div></div>
+</div>
+
+<script type="module">
+import RFB from '/vendor/novnc/core/rfb.js';
+
+const NAME = decodeURIComponent(location.pathname.split('/').filter(Boolean)[1] || '');
+document.getElementById('name').textContent = NAME;
+document.title = NAME + ' · desktop';
+
+const screen = document.getElementById('screen');
+const note = t => {
+  let el = document.getElementById('note');
+  if (!el) { el = document.createElement('div'); el.id = 'note'; screen.appendChild(el); }
+  el.innerHTML = t;
+};
+function setState(cls, text) {
+  document.getElementById('dot').className = 'dot ' + cls;
+  document.getElementById('stext').textContent = text;
+}
+
+let rfb = null;
+function connect() {
+  const url = (location.protocol === 'https:' ? 'wss://' : 'ws://')
+            + location.host + '/api/vnc/' + encodeURIComponent(NAME);
+  try {
+    rfb = new RFB(screen, url);
+  } catch (e) { setState('err', 'failed'); note(String(e)); return; }
+
+  // The guest's screen is whatever size the guest decided. `resizeSession`
+  // would ask it to match this pane, which a plain VGA adapter cannot do --
+  // there is no guest agent to receive the request. Scale to fit instead, the
+  // same choice the serial console makes for the same reason.
+  rfb.scaleViewport = true;
+  rfb.resizeSession = false;
+  rfb.background = '#000';
+
+  rfb.addEventListener('connect', () => {
+    setState('on', 'connected');
+    const el = document.getElementById('note');
+    if (el) el.remove();
+  });
+  rfb.addEventListener('disconnect', ev => {
+    setState('err', 'disconnected');
+    window.__vnc.events.push({ at: Date.now(), detail: ev.detail });
+    // clean:false means it dropped rather than being closed on purpose, which
+    // is the case worth retrying.
+    note('disconnected' + (ev.detail && ev.detail.clean ? '' : ' — retrying…'));
+    if (!(ev.detail && ev.detail.clean)) setTimeout(connect, 3000);
+  });
+  rfb.addEventListener('securityfailure',
+    ev => window.__vnc.events.push({ at: Date.now(), security: ev.detail }));
+}
+
+// A second RFB cannot inspect the first, and the interesting failures all
+// happen before anything is drawn -- so the page records its own history.
+window.__vnc = { events: [], get rfb() { return rfb; } };
+
+// A stopped instance, or one created without a display adapter, answers the
+// websocket route with a JSON error rather than an upgrade. Ask first so the
+// page can say which of those it is instead of showing a dead black rectangle.
+fetch('/api/instance/' + encodeURIComponent(NAME))
+  .then(r => r.json())
+  .then(d => {
+    if (d.error) { setState('err', 'no such machine'); note(d.error); return; }
+    document.getElementById('meta').textContent =
+      `${d.vcpus} cpu · ${d.memory_mb} MB · ${d.graphics} vga`;
+    if (!d.running) {
+      setState('err', 'stopped');
+      note('<div><b>' + NAME + '</b> is not running.<br>'
+         + 'Start it from the fleet, then reload.</div>');
+      return;
+    }
+    if (d.graphics === 'none') {
+      setState('err', 'no display');
+      note('<div><b>' + NAME + '</b> has no display adapter.<br><br>'
+         + 'It was created headless, so there is no framebuffer to show — the '
+         + 'VNC port would connect and stay black forever.<br>'
+         + 'Recreate it with a display: '
+         + '<code>vps.py create ' + NAME + ' --graphics std</code><br><br>'
+         + 'Its serial console still works.</div>');
+      return;
+    }
+    connect();
+  })
+  .catch(e => { setState('err', 'bridge unreachable'); note(String(e)); });
+
+document.getElementById('cad').addEventListener('click', () => {
+  if (rfb) rfb.sendCtrlAltDel();
+});
+</script>

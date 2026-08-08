@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import hashlib
 import json
 import mimetypes
 import os
@@ -73,6 +74,48 @@ def strip_queries(buf: bytes) -> bytes:
     something now would never get a reply.
     """
     return _TERM_QUERY.sub(b"", buf)
+
+
+WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def ws_frame(payload: bytes, opcode: int = 0x2) -> bytes:
+    """One server->client WebSocket frame. Server frames are never masked."""
+    n = len(payload)
+    head = bytes([0x80 | opcode])
+    if n < 126:
+        head += bytes([n])
+    elif n < 65536:
+        head += b"\x7e" + n.to_bytes(2, "big")
+    else:
+        head += b"\x7f" + n.to_bytes(8, "big")
+    return head + payload
+
+
+def ws_read(rf) -> tuple[int, bytes] | None:
+    """Read one client->server frame. Returns (opcode, payload) or None at EOF.
+
+    Client frames are ALWAYS masked -- an unmasked one is a protocol error, but
+    unmasking unconditionally is wrong too, so the mask bit is honoured rather
+    than assumed.
+    """
+    hdr = rf.read(2)
+    if len(hdr) < 2:
+        return None
+    opcode = hdr[0] & 0x0F
+    masked = hdr[1] & 0x80
+    n = hdr[1] & 0x7F
+    if n == 126:
+        n = int.from_bytes(rf.read(2), "big")
+    elif n == 127:
+        n = int.from_bytes(rf.read(8), "big")
+    mask = rf.read(4) if masked else b""
+    data = rf.read(n) if n else b""
+    if len(data) < n:
+        return None
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
 
 
 class Console:
@@ -327,6 +370,107 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             con.unsubscribe(q)
 
+    # -- VNC over WebSocket ------------------------------------------------
+    def _vnc(self, name: str) -> None:
+        """Bridge a WebSocket to the instance's VNC port.
+
+        noVNC speaks RFB inside binary WebSocket frames, and websockify is not
+        installed on this host -- so the framing is done here rather than adding
+        a system dependency for ~80 lines of protocol.
+
+        The HTTP connection is hijacked: after the 101 there is no more HTTP on
+        this socket, so nothing below may touch send_response/end_headers again.
+        """
+        try:
+            rec = vps.load(name)
+        except vps.VpsError as e:
+            self._err(str(e), 404)
+            return
+        if not vps.is_running(rec):
+            self._err(f"{name}: not running", 409)
+            return
+        if rec.get("graphics", "none") == "none":
+            # A VNC port with no VGA device behind it accepts the connection and
+            # then shows nothing forever, which reads as a broken viewer. Say
+            # what is actually wrong.
+            self._err(f"{name}: has no display adapter (created with "
+                      f"graphics=none); recreate it with --graphics std", 409)
+            return
+
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            self._err("not a websocket request", 400)
+            return
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in ALLOWED_ORIGINS:
+            # The browser does NOT apply CORS to WebSockets, so this check is
+            # the only thing standing between a hostile page and the framebuffer
+            # of every guest on this box.
+            self._err(f"origin not allowed: {origin}", 403)
+            return
+
+        try:
+            vnc = socket.create_connection(("127.0.0.1", 5900 + rec["vnc_display"]), 5)
+        except OSError as e:
+            self._err(f"{name}: cannot reach VNC: {e}", 502)
+            return
+        # create_connection's timeout applies to the RESULTING SOCKET, not just
+        # to connecting -- so leaving it at 5s made recv() raise after five
+        # seconds of the silence that is completely normal on an idle VNC
+        # session, and the pump below tore down a perfectly healthy connection.
+        # It presented as a viewer that connected, drew nothing, and reported a
+        # CLEAN disconnect, which reads like the guest hung up rather than like
+        # a timeout of ours. Blocking is what a proxy pump wants.
+        vnc.settimeout(None)
+
+        accept = base64.b64encode(
+            hashlib.sha1(key.encode() + WS_GUID).digest()).decode()
+        self.close_connection = True
+        self.wfile.write(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Accept: " + accept.encode() + b"\r\n\r\n")
+        self.wfile.flush()
+
+        def down():
+            """VNC -> browser."""
+            try:
+                while True:
+                    data = vnc.recv(65536)
+                    if not data:
+                        break
+                    self.wfile.write(ws_frame(data))
+                    self.wfile.flush()
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    self.connection.shutdown(socket.SHUT_RDWR)
+
+        t = threading.Thread(target=down, daemon=True)
+        t.start()
+        try:
+            while True:
+                got = ws_read(self.rfile)
+                if got is None:
+                    break
+                opcode, data = got
+                if opcode == 0x8:                       # close
+                    break
+                if opcode == 0x9:                       # ping -> pong
+                    self.wfile.write(ws_frame(data, 0xA))
+                    self.wfile.flush()
+                    continue
+                if opcode in (0x1, 0x2, 0x0) and data:
+                    vnc.sendall(data)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                vnc.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                vnc.close()
+
     # -- routing ----------------------------------------------------------
     def do_OPTIONS(self):
         self.send_response(204)
@@ -342,6 +486,10 @@ class Handler(BaseHTTPRequestHandler):
             self._static("fleet.html")
         elif parts[:1] == ["console"] and len(parts) == 2:
             self._static("console.html")
+        elif parts[:1] == ["desktop"] and len(parts) == 2:
+            self._static("desktop.html")
+        elif parts[:2] == ["api", "vnc"] and len(parts) == 3:
+            self._vnc(parts[2])
         elif parts[:1] in (["vendor"], ["static"]):
             self._static("/".join(parts[1:]) if parts[0] == "static" else path.lstrip("/"))
         elif path == "/api/fleet":
@@ -379,10 +527,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._err("name must be alphanumeric (- and _ allowed)")
                 return
             try:
+                gfx = b.get("graphics") or "none"
+                if gfx not in ("none", "std", "virtio"):
+                    self._err(f"unknown graphics mode: {gfx}")
+                    return
                 rec = vps.create(
                     name, b.get("golden") or self._default_golden(),
                     int(b.get("memory") or 1024), int(b.get("vcpus") or 1),
-                    b.get("disk") or "10G",
+                    b.get("disk") or "10G", "park", gfx,
                 )
                 if b.get("start"):
                     vps.start(name)

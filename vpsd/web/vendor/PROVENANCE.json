@@ -1,5 +1,5 @@
 {
-  "_note": "Vendored third-party assets. Licence: MIT (xterm.js, Copyright (c) 2017 The xterm.js authors). Re-fetch with the recorded url and check the sha256 before trusting a replacement.",
+  "_note": "Vendored third-party assets. xterm.js is MIT (Copyright (c) 2017 The xterm.js authors); noVNC is MPL-2.0. Re-fetch with the recorded url and check the hash before trusting a replacement.",
   "assets": {
     "xterm.js": {
       "url": "https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js",
@@ -15,6 +15,14 @@
       "url": "https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js",
       "bytes": 1497,
       "sha256": "bdaefa370b1bfc42ee88d46fe6072400902a4d4b2d45cd93438dda9b23c97089"
+    },
+    "novnc/ (core/ + vendor/, ES modules)": {
+      "url": "https://github.com/novnc/noVNC/archive/refs/tags/v1.6.0.tar.gz (core/, vendor/, LICENSE.txt)",
+      "why_not_npm": "The npm package @novnc/novnc ships only lib/, which is the babel-compiled CommonJS build (require/exports) and cannot be loaded as an ES module in a browser. The ES module source is only in the git tree, under core/.",
+      "modules": 54,
+      "bytes": 579426,
+      "sha256_of_concatenated_sorted_js": "032b19dd0f10013ea9bc851ea27a0fad1a0720f4a3282526afecad72f84c6a13",
+      "licence": "MPL-2.0 (LICENSE.txt included)"
     }
   }
 }

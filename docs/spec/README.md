@@ -242,12 +242,60 @@ Two things that are not obvious:
   reader, and a terminal needs to POST keystrokes. Proxying it would produce a
   terminal that displays perfectly and cannot be typed into.
 
-The fleet list is **read-only on purpose**. Spawning a guest is a real action
-with a real cost and does not belong one button-press away in a tab strip;
-create/destroy live in the standalone UI.
+The rail manages the fleet fully: selecting a machine opens an action strip
+(**console · desktop · start/stop · reimage · destroy**) and `＋ NEW MACHINE`
+creates one, with a "give it a screen" checkbox that maps to `graphics=std`.
+Selection is keyed by **name, not index**, or the strip would jump to a
+different machine whenever the 4-second poll re-sorted the list. `destroy` and
+`reimage` confirm; in-flight actions disable their buttons, because `destroy` is
+not a thing to fire twice on a double click. `desktop` is offered only for a
+machine that has a display adapter — otherwise it would open a tab whose only
+content is an apology.
 
-**VNC** is exposed per instance at `127.0.0.1:590N` and is still unwired — it
-needs `websockify` + noVNC, neither of which is installed here.
+### The desktop
+
+**Done: a FreeBSD desktop in the browser**, via `GET /desktop/<name>`. icewm on
+X.org, keyboard and mouse verified reaching the guest.
+
+Four things had to be true, and the first was not:
+
+- **`-nodefaults` means no display adapter.** Every instance had an open VNC
+  port with no framebuffer behind it, which accepts a connection and then shows
+  nothing forever — indistinguishable from a broken viewer. Instances now carry
+  a `graphics` field (`none` | `std` | `virtio`); `none` is still the default,
+  because a server guest gains nothing from a second console.
+- **`VGA` (bochs std), not virtio-vga.** It is what UEFI's framebuffer and
+  Xorg's `scfb` driver both understand with no DRM kernel module — the
+  difference between a desktop that comes up on a stock GENERIC kernel and one
+  that needs `drm-kmod` matched to it.
+- **A WebSocket→TCP proxy**, since `websockify` is not installed. RFC 6455
+  framing is ~80 lines in `api.py` (`ws_frame`/`ws_read`, both unit-tested)
+  rather than a new system dependency. The browser does **not** apply CORS to
+  WebSockets, so the Origin check there is the only thing between a hostile
+  page and every guest's framebuffer.
+- **noVNC must come from git, not npm.** The npm package `@novnc/novnc` ships
+  only `lib/`, which is the babel-compiled **CommonJS** build (`require`/
+  `exports`) and cannot be loaded as an ES module in a browser. The ES modules
+  are only in the GitHub tree, under `core/`. Vendored with its licence and a
+  hash in `PROVENANCE.json`.
+
+The terminal and the framebuffer make the same call for the same reason: **scale
+to fit, never reflow/resize.** A serial line has no in-band resize, and a plain
+VGA has no guest agent to receive a resize request, so a viewer that claimed to
+change the guest's geometry would be lying.
+
+`distro/parkbsd-desktop.conf` is the graphical flavour — a **separate config,
+not a flag**, because the whole point of the server image is that an instance
+costs 51 MB. It autologins root on `ttyv0` only (via its own `Pc-autologin`
+gettytab entry, so the serial console keeps a normal login) and starts X from
+`.profile` **without `exec`** — an `exec` would end the session on failure,
+getty would autologin and retry, and the only symptom of the resulting boot loop
+would be a flickering black screen.
+
+**It costs 4.48 GB** against the server image's 364 MB: 4.1 GB of that is
+`/usr/local`, because `xorg-minimal` pulls Mesa which on FreeBSD pulls LLVM for
+software rasterisation. That is the price of a desktop here and it is not yet
+optimised.
 
 ### Three defects this work exposed, all worth generalising
 
@@ -282,6 +330,11 @@ answer it would have got. Verified: `stty size` → `24 80`.
   is not a loop, it is a substrate — and writing one before it is true would be
   fabrication.
 - **No snapshot/restore.** qcow2 internal snapshots are free and unwired.
+- **The desktop image is 4.48 GB**, ~4.1 GB of it Mesa/LLVM pulled in by
+  `xorg-minimal` for software rasterisation. A narrower package list (X server
+  + scfb without full Mesa) is very likely to cut this hard, and is untried.
+- **`graphics` cannot be changed on an existing instance.** It is fixed at
+  create time; there is no `vps.py set`.
 - **`vpsd` has no test suite.** Everything above was verified by running it,
   which is not the same thing. `strip_queries` is the only unit-tested piece.
 - **PARKBSD's root has an empty password and `ttyu0` is marked `secure`**, so

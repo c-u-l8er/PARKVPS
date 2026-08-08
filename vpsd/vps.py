@@ -360,7 +360,7 @@ runcmd:
 # --------------------------------------------------------------------------
 
 def create(name: str, golden: str, memory: int = 2048, vcpus: int = 2,
-           disk: str = "20G", user: str = "park") -> dict:
+           disk: str = "20G", user: str = "park", graphics: str = "none") -> dict:
     _ensure_dirs()
     if _record_path(name).exists():
         raise VpsError(f"instance already exists: {name}")
@@ -386,6 +386,7 @@ def create(name: str, golden: str, memory: int = 2048, vcpus: int = 2,
         "golden": golden,
         "disk": str(overlay),
         "disk_size": disk,
+        "graphics": graphics,
         "memory_mb": memory,
         "vcpus": vcpus,
         "user": user,
@@ -397,6 +398,28 @@ def create(name: str, golden: str, memory: int = 2048, vcpus: int = 2,
     save(rec)
     build_seed(rec)
     return rec
+
+
+def _graphics_argv(rec: dict) -> list[str]:
+    """The VGA device, or none.
+
+    `-nodefaults` means no display adapter is added unless one is asked for --
+    so an instance without this has a VNC port that accepts connections and
+    shows nothing at all, which reads as a broken viewer rather than as a
+    machine with no screen. A server guest genuinely wants none: it costs
+    memory and gives FreeBSD a second console to split its attention over.
+
+    `VGA` (bochs-compatible std VGA) rather than virtio-vga on purpose. It is
+    what FreeBSD's EFI framebuffer and Xorg's scfb driver both understand
+    without loading a DRM kernel module, which is the difference between a
+    desktop that comes up and one that needs drm-kmod to match the kernel.
+    """
+    mode = rec.get("graphics", "none")
+    if mode == "none":
+        return []
+    if mode == "virtio":
+        return ["-device", "virtio-vga"]
+    return ["-device", "VGA,vgamem_mb=32"]
 
 
 def _qemu_argv(rec: dict) -> list[str]:
@@ -431,6 +454,7 @@ def _qemu_argv(rec: dict) -> list[str]:
         "-device", "virtio-net-pci,netdev=n0",
         "-device", "virtio-rng-pci",
         "-device", "virtio-balloon-pci",
+    ] + _graphics_argv(rec) + [
         # Two consoles on purpose: the serial socket is what an agent drives and
         # what RAVIO will stream as text; VNC is the framebuffer a human tabs to.
         # logfile= records the console to disk as well as offering the socket.
@@ -590,6 +614,7 @@ def status(name: str) -> dict:
         "memory_mb": rec["memory_mb"],
         "vcpus": rec["vcpus"],
         "golden": rec["golden"],
+        "graphics": rec.get("graphics", "none"),
         "uptime_s": round(time.time() - rec["started"]) if running and rec.get("started") else 0,
     }
     if running:
@@ -643,7 +668,7 @@ def cmd_list(_args) -> int:
 
 
 def cmd_create(a) -> int:
-    rec = create(a.name, a.golden, a.memory, a.vcpus, a.disk, a.user)
+    rec = create(a.name, a.golden, a.memory, a.vcpus, a.disk, a.user, a.graphics)
     print(f"created {rec['name']}  ssh=127.0.0.1:{rec['ssh_port']}  "
           f"vnc=127.0.0.1:{5900 + rec['vnc_display']}")
     if a.start:
@@ -729,6 +754,8 @@ def main(argv=None) -> int:
     c.add_argument("--vcpus", type=int, default=2)
     c.add_argument("--disk", default="20G")
     c.add_argument("--user", default="park")
+    c.add_argument("--graphics", default="none", choices=["none", "std", "virtio"],
+                   help="add a VGA device so VNC has something to show")
     c.add_argument("--start", action="store_true")
     c.set_defaults(fn=cmd_create)
 

@@ -21,6 +21,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import socket
 import threading
 import time
@@ -48,6 +49,30 @@ ALLOWED_ORIGINS = {
 GUARD_HEADER = "x-parkvps"
 
 RING_BYTES = 128 * 1024
+
+# CSI ... n  (device status report) and CSI ... c  (device attributes) are
+# QUESTIONS: a terminal that receives one is required to write an answer back.
+# OSC ... ? ... is the same for colour queries.
+_TERM_QUERY = re.compile(rb"\x1b\[[0-9;?>=]*[nc]|\x1b\][0-9]+;\?[^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def strip_queries(buf: bytes) -> bytes:
+    """Remove terminal queries from REPLAYED scrollback.
+
+    Replaying a recording into a live terminal is not display-only. xterm.js
+    answers any query it is fed, and the answer goes to the guest as input --
+    so a `ESC[6n` recorded during boot gets answered minutes later, arrives at
+    a shell prompt that never asked, and is executed:
+
+        root@park1:~ # 4;80R
+        -sh: 80R: not found
+
+    The guest asked the question in the past and has already stopped listening;
+    nothing can make that answer useful. Only the backlog is filtered -- live
+    output must pass through untouched, or a guest that legitimately asks
+    something now would never get a reply.
+    """
+    return _TERM_QUERY.sub(b"", buf)
 
 
 class Console:
@@ -93,9 +118,8 @@ class Console:
         except OSError:
             self.ring = bytearray()
 
-    def _reader(self) -> None:
-        sock = self.sock
-        while sock is not None:
+    def _reader(self, sock: socket.socket) -> None:
+        while True:
             try:
                 data = sock.recv(4096)
             except OSError:
@@ -113,7 +137,21 @@ class Console:
                 # dropped on the floor rather than waited on.
                 with contextlib.suppress(queue.Full):
                     q.put_nowait(data)
-            sock = self.sock
+
+        # The guest went away -- stopped, reimaged, or crashed. Drop the socket
+        # so the next subscriber reconnects to the NEW qemu instead of writing
+        # into a dead fd. Leaving it set is not a leak, it is a crash: the next
+        # keystroke raises inside the request handler and the client sees the
+        # connection close with no response at all.
+        #
+        # The identity check matters. A stop/start pair can have the new socket
+        # already installed by the time this thread notices the old one ended,
+        # and clearing unconditionally would tear down a live console.
+        with self.lock:
+            if self.sock is sock:
+                self.sock = None
+        with contextlib.suppress(OSError):
+            sock.close()
 
     def _ensure_open(self) -> None:
         if self.sock is not None:
@@ -125,7 +163,7 @@ class Console:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.connect(str(path))
         self.sock = s
-        self.thread = threading.Thread(target=self._reader, daemon=True)
+        self.thread = threading.Thread(target=self._reader, args=(s,), daemon=True)
         self.thread.start()
 
     def _close(self) -> None:
@@ -142,7 +180,7 @@ class Console:
             self._ensure_open()
             q: queue.Queue = queue.Queue(maxsize=256)
             self.subs.add(q)
-            return q, bytes(self.ring)
+            return q, strip_queries(bytes(self.ring))
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self.lock:
@@ -153,8 +191,15 @@ class Console:
     def write(self, data: bytes) -> None:
         with self.lock:
             self._ensure_open()
-            if self.sock is not None:
-                self.sock.sendall(data)
+            try:
+                if self.sock is not None:
+                    self.sock.sendall(data)
+            except OSError as e:
+                # Racing the reader thread: the guest can go away between
+                # _ensure_open and the send. Turn it into the error the caller
+                # already handles rather than a 500 with no body.
+                self._close()
+                raise vps.VpsError(f"{self.name}: console write failed: {e}") from e
 
 
 _consoles: dict[str, Console] = {}

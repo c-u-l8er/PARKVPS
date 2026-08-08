@@ -184,35 +184,92 @@ RAM, a dozen tabs is a disk rounding error and a RAM question only.
 
 ---
 
-## 6. Path to the PARK scene
+## 6. The API, the console, and the PARK scene
 
-Nothing in RAVIO has been touched. The integration surface, from the existing
-code as recorded in RAVIO's spec:
+**Done and verified: a machine is a tab.** Opening `⬢ MACHINES` in PARK's rail
+lists the fleet; clicking a running instance opens its serial console as a tab
+in the same strip the web reader uses, with a live root shell inside.
 
-- PARK is already **two layers** — screen `#park` (z-10) and rail `#pchrome`
-  (z-4, behind the dash so the shifter stays clickable). The rail already has a
-  tab strip, address bar and history. **The tab strip is the fleet list.**
-- Today a tab's content is an `<iframe>` pointed at the `/ext/<host>` read-only
-  proxy. A tab becomes an instance by changing what that pane shows.
+### The server — `vpsd/api.py` (port 8905, stdlib, localhost)
 
-Two console transports, and the image already serves both:
+| route | |
+|---|---|
+| `GET /api/fleet` | instances + available golden images |
+| `GET /api/instance/<n>` | one instance |
+| `POST /api/instance/<n>/{start,stop,reimage,destroy}` | lifecycle |
+| `POST /api/create` | new instance |
+| `GET /api/console/<n>/stream` | serial output, SSE, base64 frames |
+| `POST /api/console/<n>/input` | keystrokes in |
+| `GET /console/<n>` | the terminal page, built to be iframed |
+| `GET /` | a standalone fleet UI |
 
-- **Serial → xterm.js.** `var/run/<name>/serial.sock` is a live unix socket and
-  `var/log/<name>-console.log` is the full scrollback. A small WebSocket bridge
-  in `bridge.py`'s style is all that stands between it and a terminal in the
-  pane. This is the cheap, legible, text-first option and it is what the distro
-  is tuned for.
-- **VNC → framebuffer.** Every instance already exposes `127.0.0.1:590N`. This
-  needs `websockify` + noVNC, **neither of which is installed on this host**.
+Deliberate choices:
 
-Suggested next steps, in order:
+- **The console is a broker, not a connection per viewer.** A QEMU
+  `-chardev socket` accepts exactly one client, so a second viewer would simply
+  hang. The broker holds the socket and fans out; it connects lazily and lets go
+  when the last viewer leaves, which keeps `vps.py console` (socat, same socket)
+  working whenever the web console is closed.
+- **Scrollback is primed from QEMU's own logfile**, so a viewer sees the boot it
+  was not present for.
+- **Frames are base64.** Serial output is arbitrary bytes: a chunk boundary can
+  land mid-UTF-8, and a raw newline would terminate the SSE frame.
+- **The terminal is a fixed 80×24, scaled by CSS.** A serial line has no in-band
+  resize, so a terminal that reflowed to the pane would wrap where the guest
+  does not.
+- **Mutations require an `x-parkvps` header**, which a cross-origin form cannot
+  send, so it forces a preflight that the origin allowlist refuses. Binding to
+  localhost is *not* protection — localhost is reachable from any page the
+  operator happens to be browsing.
 
-1. A read-only `/api/fleet` route over the instance-record directory — enough to
-   render the tab strip against real machines.
-2. The serial WebSocket bridge + xterm.js in the PARK pane. First real tab.
-3. Lifecycle actions (create/start/stop/destroy) behind the rail's controls.
-4. VNC only if a graphical guest is actually wanted; it costs two new host
-   dependencies.
+### RAVIO side
+
+`world/index.html` only: a `#tabvps` button and `#vpslist` in the rail,
+`newVpsTab()`, a `vps` branch in `tabTitle`, and `vps` carried through
+`tabsSave`/`tabsRestore`. The tab machinery is otherwise untouched — select,
+close, and the frame kept alive behind the active one all already did the right
+thing for anything that is a page.
+
+Two things that are not obvious:
+
+- **A machine tab cannot be restored from its URL.** `tabsRestore` runs every
+  saved address through `proxyForUrl`, which rewrites the console's absolute
+  address to `/ext/127.0.0.1:8905/...` and serves it through the bridge — at
+  which point the page loads, looks right, and its console stream points at the
+  wrong origin. The *name* is the durable identity; the address is derived from
+  it on the way back in.
+- **The console must not go through `/ext/`** at all: that proxy is a GET-only
+  reader, and a terminal needs to POST keystrokes. Proxying it would produce a
+  terminal that displays perfectly and cannot be typed into.
+
+The fleet list is **read-only on purpose**. Spawning a guest is a real action
+with a real cost and does not belong one button-press away in a tab strip;
+create/destroy live in the standalone UI.
+
+**VNC** is exposed per instance at `127.0.0.1:590N` and is still unwired — it
+needs `websockify` + noVNC, neither of which is installed here.
+
+### Three defects this work exposed, all worth generalising
+
+- **An instrument that ruins what it measures.** `status()` probed readiness by
+  reading sshd's banner and closing, which sshd logs at error level, which
+  FreeBSD's syslog sends to `/dev/console`. Polling `/api/fleet` every 3s
+  flooded every guest's console *at exactly the poll rate*. Measured 690 bytes
+  per 20s before, 0 per 25s after caching readiness per pid.
+- **Replaying a recording into a live terminal is not display-only.** xterm.js
+  answers any query it is fed, and the answer goes to the guest as *input*. A
+  `ESC[6n` recorded during boot got answered minutes later, arrived at a shell
+  prompt that never asked, and was executed (`-sh: 80R: not found`). Backlog is
+  now stripped of `CSI…n` / `CSI…c` / OSC colour queries; live output is not,
+  or a guest asking something now would never get a reply.
+- **A broker must notice its guest leaving.** The reader thread exited on EOF
+  but left the socket set, so the next keystroke after a `reimage` wrote to a
+  dead fd and took the request handler down with no response at all.
+
+Independently, the distro stopped probing the terminal: FreeBSD's
+`/root/.profile` runs `resizewin -z` on serial lines, whose reply arrives after
+the probe has timed out. Replaced with `stty rows 24 cols 80`, which is the
+answer it would have got. Verified: `stty size` → `24 80`.
 
 ---
 
@@ -226,7 +283,19 @@ Suggested next steps, in order:
   fabrication.
 - **No snapshot/restore.** qcow2 internal snapshots are free and unwired.
 - **`vpsd` has no test suite.** Everything above was verified by running it,
-  which is not the same thing.
+  which is not the same thing. `strip_queries` is the only unit-tested piece.
+- **PARKBSD's root has an empty password and `ttyu0` is marked `secure`**, so
+  anyone who can reach the console socket is root without authenticating. That
+  is fine while every instance is reachable only through a unix socket on this
+  machine, and is exactly wrong the moment one is exposed. It is a decision, not
+  an oversight — but it is a decision that has to be revisited before anything
+  here listens on a real address.
+- **Console input is one HTTP POST per keystroke batch.** Fine on localhost;
+  the reason terminal size negotiation could not complete in time. A WebSocket
+  would fix the latency and is not built.
+- **RAVIO's changes are uncommitted on purpose.** That tree had ~3,200
+  uncommitted lines from other work when this landed, and committing would have
+  swept up someone else's in-progress changes.
 - **The name `PARKBSD` is a placeholder.** Rename it in `parkbsd.conf` and the
   image, hostname, MOTD and artifact name all follow.
 - **The golden image is built from `quarterly`**, not `latest`.

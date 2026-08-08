@@ -1,0 +1,130 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>console</title>
+<link rel="stylesheet" href="/vendor/xterm.css">
+<style>
+  :root { --cool:#7fd4ff; --dim:#8aa0b4; }
+  html, body { margin:0; height:100%; background:#05070e; color:var(--dim);
+               font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #wrap { position:absolute; inset:0; display:flex; flex-direction:column; }
+  #bar { flex:0 0 auto; display:flex; align-items:center; gap:10px;
+         padding:5px 10px; border-bottom:1px solid #16202e; background:#080d17; }
+  #bar b { color:var(--cool); font-weight:600; letter-spacing:.04em; }
+  #state { margin-left:auto; }
+  .dot { display:inline-block; width:7px; height:7px; border-radius:50%;
+         background:#43506b; margin-right:5px; vertical-align:middle; }
+  .dot.on { background:#5ad07a; } .dot.err { background:#e06c5c; }
+  /* The terminal is a FIXED 80x24 and scaled to fit. A serial console has no
+     in-band resize -- the guest's tty stays 80 columns no matter how wide this
+     pane is -- so a terminal that reflows to the pane would wrap in a place the
+     guest does not agree with. Scaling keeps the two in step. */
+  #stage { flex:1 1 auto; position:relative; overflow:hidden; }
+  #scaler { position:absolute; top:0; left:0; transform-origin:top left; }
+  #hint { flex:0 0 auto; padding:4px 10px; color:#4d5f75; border-top:1px solid #16202e; }
+</style>
+
+<div id="wrap">
+  <div id="bar">
+    <b id="name">—</b>
+    <span id="meta"></span>
+    <span id="state"><span class="dot" id="dot"></span><span id="stext">connecting</span></span>
+  </div>
+  <div id="stage"><div id="scaler"><div id="term"></div></div></div>
+  <div id="hint">serial console · click to type · 80×24</div>
+</div>
+
+<script src="/vendor/xterm.js"></script>
+<script>
+const NAME = decodeURIComponent(location.pathname.split('/').filter(Boolean)[1] || '');
+document.getElementById('name').textContent = NAME;
+document.title = NAME + ' · console';
+
+const term = new Terminal({
+  cols: 80, rows: 24, convertEol: false, cursorBlink: true,
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 14,
+  theme: { background: '#05070e', foreground: '#c8d6e5', cursor: '#7fd4ff' },
+});
+term.open(document.getElementById('term'));
+
+// Scale the fixed-size terminal into whatever room the pane has. Measured off
+// the rendered element rather than computed from font metrics, because the
+// glyph cell size is the browser's decision and not ours.
+function fit() {
+  const el = document.querySelector('#term .xterm-screen') || document.getElementById('term');
+  const w = el.offsetWidth, h = el.offsetHeight;
+  if (!w || !h) return;
+  const stage = document.getElementById('stage');
+  const s = Math.min(stage.clientWidth / w, stage.clientHeight / h);
+  const sc = document.getElementById('scaler');
+  sc.style.transform = 'scale(' + s + ')';
+  // Centre horizontally in the leftover room; top-aligned so a boot log reads
+  // from the top of the pane rather than floating in the middle of it.
+  sc.style.left = Math.max(0, (stage.clientWidth - w * s) / 2) + 'px';
+}
+new ResizeObserver(fit).observe(document.getElementById('stage'));
+setTimeout(fit, 0);
+
+function setState(cls, text) {
+  document.getElementById('dot').className = 'dot ' + cls;
+  document.getElementById('stext').textContent = text;
+}
+
+// --- output -----------------------------------------------------------------
+// Bytes arrive base64-encoded: serial output is arbitrary bytes, and a chunk
+// boundary can land inside a UTF-8 sequence. Hand xterm the raw Uint8Array and
+// let it do the decoding, which it does statefully across writes.
+let es = null;
+function connect() {
+  if (es) es.close();
+  es = new EventSource('/api/console/' + encodeURIComponent(NAME) + '/stream');
+  es.onopen = () => setState('on', 'connected');
+  es.onerror = () => setState('err', 'reconnecting…');
+  es.onmessage = ev => {
+    const bin = atob(ev.data);
+    const buf = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+    term.write(buf);
+  };
+}
+connect();
+
+// --- input ------------------------------------------------------------------
+let pending = [];
+let flushing = false;
+async function flush() {
+  if (flushing || !pending.length) return;
+  flushing = true;
+  const chunk = pending.join('');
+  pending = [];
+  try {
+    // Encode as bytes, not as a JS string: a multi-byte character typed into
+    // the terminal must reach the guest as UTF-8, not as code units.
+    const bytes = new TextEncoder().encode(chunk);
+    let s = '';
+    bytes.forEach(b => s += String.fromCharCode(b));
+    await fetch('/api/console/' + encodeURIComponent(NAME) + '/input', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-parkvps': '1' },
+      body: JSON.stringify({ b64: btoa(s) }),
+    });
+  } catch (e) {
+    setState('err', 'input failed');
+  }
+  flushing = false;
+  if (pending.length) flush();
+}
+term.onData(d => { pending.push(d); flush(); });
+
+document.getElementById('stage').addEventListener('click', () => term.focus());
+setTimeout(() => term.focus(), 50);
+
+// Fetch identity for the header. Cosmetic, so a failure is silent.
+fetch('/api/instance/' + encodeURIComponent(NAME))
+  .then(r => r.json())
+  .then(d => {
+    if (d.error) return;
+    document.getElementById('meta').textContent =
+      `${d.vcpus} cpu · ${d.memory_mb} MB · ssh :${d.ssh_port}`;
+  })
+  .catch(() => {});
+</script>

@@ -35,6 +35,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -169,6 +170,38 @@ def _ssh_answers(port: int, timeout: float = 1.0) -> bool:
             return s.recv(4).startswith(b"SSH-")
     except OSError:
         return False
+
+
+# name -> (pid, ready, checked_at). Guarded because api.py serves concurrently.
+_ready_cache: dict[str, tuple[int, bool, float]] = {}
+_ready_lock = threading.Lock()
+_READY_TTL = 3.0
+
+
+def _ssh_ready(name: str, pid: int, port: int) -> bool:
+    """Cached readiness, because the probe is NOT free to the guest.
+
+    Reading sshd's banner and closing without completing a key exchange makes
+    sshd log `kex_exchange_identification: read: Connection reset by peer` at
+    error level, and FreeBSD's default syslog.conf sends *.err to /dev/console.
+    Polling /api/fleet every 3s therefore wrote two error lines per poll onto
+    the serial console of every running guest -- which was visible as the
+    console being unusable under a flood of our own making, at exactly the poll
+    rate.
+
+    So: once an instance has answered, it is not probed again for the life of
+    that pid (a guest whose sshd has come up does not un-come-up), and a guest
+    still booting is probed at most once per TTL.
+    """
+    with _ready_lock:
+        ent = _ready_cache.get(name)
+        if ent and ent[0] == pid:
+            if ent[1] or (time.time() - ent[2]) < _READY_TTL:
+                return ent[1]
+    ready = _ssh_answers(port)
+    with _ready_lock:
+        _ready_cache[name] = (pid, ready, time.time())
+    return ready
 
 
 def _claimed_ports() -> set[int]:
@@ -562,7 +595,7 @@ def status(name: str) -> dict:
     if running:
         with contextlib.suppress(VpsError, OSError):
             out["qemu_status"] = qmp(name, "query-status").get("status")
-        out["ssh_ready"] = _ssh_answers(rec["ssh_port"])
+        out["ssh_ready"] = _ssh_ready(name, rec["pid"], rec["ssh_port"])
     return out
 
 

@@ -1,0 +1,133 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>PARKVPS fleet</title>
+<style>
+  :root { --cool:#7fd4ff; --dim:#8aa0b4; --line:#16202e; }
+  html, body { margin:0; min-height:100%; background:#05070e; color:#c8d6e5;
+               font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  main { max-width:900px; margin:0 auto; padding:22px 18px 60px; }
+  h1 { font-size:15px; letter-spacing:.08em; color:var(--cool); margin:0 0 2px;
+       font-weight:600; text-transform:uppercase; }
+  .sub { color:#4d5f75; margin-bottom:20px; }
+  table { width:100%; border-collapse:collapse; }
+  th { text-align:left; font-weight:500; color:#4d5f75; font-size:11px;
+       letter-spacing:.08em; text-transform:uppercase; padding:0 8px 6px 0;
+       border-bottom:1px solid var(--line); }
+  td { padding:8px 8px 8px 0; border-bottom:1px solid #0e1622; vertical-align:middle; }
+  .name { color:var(--cool); }
+  .dot { display:inline-block; width:7px; height:7px; border-radius:50%;
+         background:#43506b; margin-right:6px; }
+  .dot.running { background:#5ad07a; } .dot.booting { background:#e0b45c; }
+  button { font:inherit; color:var(--dim); background:transparent; cursor:pointer;
+           border:1px solid #24344a; border-radius:5px; padding:3px 9px; margin-right:4px; }
+  button:hover { border-color:var(--cool); color:var(--cool); }
+  button.danger:hover { border-color:#e06c5c; color:#e06c5c; }
+  button:disabled { opacity:.3; cursor:default; border-color:#24344a; color:var(--dim); }
+  a { color:var(--cool); }
+  form { margin-top:26px; padding-top:18px; border-top:1px solid var(--line);
+         display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input, select { font:inherit; background:#080d17; color:#c8d6e5;
+                  border:1px solid #24344a; border-radius:5px; padding:4px 8px; }
+  #msg { margin-top:14px; min-height:18px; color:#e0b45c; }
+  .muted { color:#4d5f75; }
+</style>
+
+<main>
+  <h1>PARKVPS</h1>
+  <div class="sub">local fleet · <span id="count">—</span></div>
+  <table>
+    <thead><tr><th>name</th><th>state</th><th>image</th><th>cpu/mem</th><th>ssh</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <form id="mk">
+    <input id="nm" placeholder="new instance name" size="16" required>
+    <select id="img"></select>
+    <input id="mem" type="number" value="768" min="256" step="256" size="5" title="MB">
+    <input id="cpu" type="number" value="1" min="1" max="8" size="2" title="vcpus">
+    <input id="dsk" value="10G" size="4" title="disk">
+    <button type="submit">create + start</button>
+  </form>
+  <div id="msg"></div>
+</main>
+
+<script>
+const H = { 'content-type': 'application/json', 'x-parkvps': '1' };
+const msg = t => document.getElementById('msg').textContent = t || '';
+
+async function act(name, action) {
+  msg(`${name}: ${action}…`);
+  try {
+    const r = await fetch(`/api/instance/${encodeURIComponent(name)}/${action}`,
+                          { method: 'POST', headers: H });
+    const d = await r.json();
+    msg(d.error ? `${name}: ${d.error}` : '');
+  } catch (e) { msg(String(e)); }
+  load();
+}
+
+function row(i) {
+  const state = i.running ? (i.ssh_ready ? 'running' : 'booting') : 'stopped';
+  const tr = document.createElement('tr');
+  tr.innerHTML = `
+    <td class="name">${i.name}</td>
+    <td><span class="dot ${state}"></span>${state}${i.running ? ` <span class="muted">${i.uptime_s}s</span>` : ''}</td>
+    <td class="muted">${i.golden.replace(/\.qcow2$/, '')}</td>
+    <td class="muted">${i.vcpus} · ${i.memory_mb} MB</td>
+    <td class="muted">${i.running ? ':' + i.ssh_port : '—'}</td>
+    <td></td>`;
+  const cell = tr.lastElementChild;
+  const add = (label, fn, cls) => {
+    const b = document.createElement('button');
+    b.textContent = label; if (cls) b.className = cls;
+    b.onclick = fn; cell.appendChild(b); return b;
+  };
+  if (i.running) {
+    add('console', () => window.open(`/console/${encodeURIComponent(i.name)}`, '_blank'));
+    add('stop', () => act(i.name, 'stop'));
+  } else {
+    add('start', () => act(i.name, 'start'));
+  }
+  add('destroy', () => {
+    if (confirm(`destroy ${i.name}? its disk is deleted.`)) act(i.name, 'destroy');
+  }, 'danger');
+  return tr;
+}
+
+async function load() {
+  try {
+    const d = await (await fetch('/api/fleet')).json();
+    const rows = document.getElementById('rows');
+    rows.replaceChildren(...d.instances.map(row));
+    const up = d.instances.filter(i => i.running).length;
+    document.getElementById('count').textContent =
+      `${d.instances.length} instance${d.instances.length === 1 ? '' : 's'}, ${up} running`;
+    const sel = document.getElementById('img');
+    if (sel.options.length !== d.images.length) {
+      sel.replaceChildren(...d.images.map(n => new Option(n.replace(/\.qcow2$/, ''), n)));
+      // Default to our own distro rather than the upstream base image.
+      const own = d.images.findIndex(n => !n.startsWith('FreeBSD-'));
+      if (own >= 0) sel.selectedIndex = own;
+    }
+  } catch (e) { msg('bridge unreachable: ' + e); }
+}
+
+document.getElementById('mk').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const body = {
+    name: nm.value.trim(), golden: img.value, memory: +mem.value,
+    vcpus: +cpu.value, disk: dsk.value, start: true,
+  };
+  msg(`creating ${body.name}…`);
+  try {
+    const d = await (await fetch('/api/create',
+      { method: 'POST', headers: H, body: JSON.stringify(body) })).json();
+    msg(d.error ? d.error : '');
+    if (!d.error) nm.value = '';
+  } catch (e) { msg(String(e)); }
+  load();
+});
+
+load();
+setInterval(load, 3000);
+</script>

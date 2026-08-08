@@ -21,6 +21,7 @@
   #stage { flex:1 1 auto; position:relative; overflow:hidden; }
   #scaler { position:absolute; top:0; left:0; transform-origin:top left; }
   #hint { flex:0 0 auto; padding:4px 10px; color:#4d5f75; border-top:1px solid #16202e; }
+  #hint b { color:var(--cool); font-weight:600; }
 </style>
 
 <div id="wrap">
@@ -30,7 +31,7 @@
     <span id="state"><span class="dot" id="dot"></span><span id="stext">connecting</span></span>
   </div>
   <div id="stage"><div id="scaler"><div id="term"></div></div></div>
-  <div id="hint">serial console · click to type · 80×24</div>
+  <div id="hint">serial console · click to type · 80×24 · <b>Ctrl+Alt+Shift+Esc</b> releases</div>
 </div>
 
 <script src="/vendor/xterm.js"></script>
@@ -117,6 +118,21 @@ term.onData(d => { pending.push(d); flush(); });
 
 document.getElementById('stage').addEventListener('click', () => term.focus());
 setTimeout(() => term.focus(), 50);
+
+// THE WAY OUT. xterm.js takes every keystroke once focused -- Escape included,
+// which is what RAVIO uses for "back to the road" -- so from inside a console
+// tab no key reaches the page around it. Capture phase, or the chord is
+// swallowed before we see it. Same chord as the desktop view, deliberately:
+// two different escape hatches would be one too many to remember.
+window.addEventListener('keydown', ev => {
+  if (!(ev.ctrlKey && ev.altKey && ev.shiftKey && ev.key === 'Escape')) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  term.blur();
+  window.focus();
+  try { parent.postMessage({ parkvps: 'release', name: NAME }, '*'); } catch (e) {}
+  setState('on', 'released — click to type again');
+}, true);
 
 // Fetch identity for the header. Cosmetic, so a failure is silent.
 fetch('/api/instance/' + encodeURIComponent(NAME))

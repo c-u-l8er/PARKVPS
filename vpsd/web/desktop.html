@@ -20,6 +20,9 @@
   #note { position:absolute; inset:0; display:flex; align-items:center;
           justify-content:center; text-align:center; padding:24px;
           color:#5c6580; line-height:1.7; }
+  #hint { flex:0 0 auto; padding:4px 10px; color:#4d5f75;
+          border-top:1px solid #16202e; }
+  #hint b { color:var(--cool); font-weight:600; }
 </style>
 
 <div id="wrap">
@@ -27,9 +30,11 @@
     <b id="name">—</b>
     <span id="meta"></span>
     <button id="cad" title="send ctrl-alt-delete">C·A·D</button>
+    <button id="rel" title="hand the keyboard back (Ctrl+Alt+Shift+Esc)">⎋ RELEASE</button>
     <span id="state"><span class="dot" id="dot"></span><span id="stext">connecting</span></span>
   </div>
   <div id="screen"><div id="note">connecting to the framebuffer…</div></div>
+  <div id="hint">click to type · <b>Ctrl+Alt+Shift+Esc</b> hands the keyboard back</div>
 </div>
 
 <script type="module">
@@ -119,4 +124,49 @@ fetch('/api/instance/' + encodeURIComponent(NAME))
 document.getElementById('cad').addEventListener('click', () => {
   if (rfb) rfb.sendCtrlAltDel();
 });
+
+// THE WAY OUT.
+//
+// Once the canvas has focus, noVNC swallows every keystroke and forwards it to
+// the guest -- including Escape, which is what RAVIO uses for "back to the
+// road". So from inside a desktop tab there is no key that reaches the page
+// around it, and the only exit is the mouse. This is the standard problem every
+// full-screen VNC client has, and the standard answer is a chord the guest will
+// never want.
+//
+// Ctrl+Alt+Shift+Esc rather than the Esc+CapsLock that was suggested: CapsLock
+// is a LOCK, not a modifier, so "Esc while CapsLock is on" silently steals
+// Escape from vi for as long as the light is on, and you cannot see from the
+// browser that it is. Set RELEASE_ON_CAPSLOCK below to turn that behaviour on
+// anyway -- it is one line, and it is your keyboard.
+const RELEASE_ON_CAPSLOCK = false;
+
+function releaseKeyboard() {
+  // Let go of the guest first: a modifier held down when focus leaves stays
+  // held down in the guest forever, which presents later as a keyboard that
+  // types nothing but shortcuts.
+  if (rfb) { try { rfb.blur(); } catch (e) { /* older noVNC */ } }
+  if (document.activeElement && document.activeElement.blur)
+    document.activeElement.blur();
+  window.focus();
+  // Tell the page around us, if there is one. Cross-origin, so '*' -- the
+  // message carries no secrets and the parent is expected to validate it.
+  try { parent.postMessage({ parkvps: 'release', name: NAME }, '*'); } catch (e) {}
+  setState('on', 'released — click to type again');
+}
+
+// Capture phase, so this runs BEFORE noVNC's own handler sees the key and
+// forwards it. Without capture the chord reaches the guest and never reaches us.
+window.addEventListener('keydown', ev => {
+  const chord = ev.ctrlKey && ev.altKey && ev.shiftKey && ev.key === 'Escape';
+  const caps = RELEASE_ON_CAPSLOCK && ev.key === 'Escape'
+            && ev.getModifierState && ev.getModifierState('CapsLock');
+  if (chord || caps) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    releaseKeyboard();
+  }
+}, true);
+
+document.getElementById('rel').addEventListener('click', releaseKeyboard);
 </script>

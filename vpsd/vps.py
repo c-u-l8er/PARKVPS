@@ -417,9 +417,23 @@ def _graphics_argv(rec: dict) -> list[str]:
     mode = rec.get("graphics", "none")
     if mode == "none":
         return []
+
+    # A USB TABLET IS NOT OPTIONAL FOR A USABLE DESKTOP.
+    #
+    # VNC speaks ABSOLUTE pointer positions. With only the default PS/2 mouse,
+    # QEMU has to convert those into relative motion deltas, and the guest's
+    # idea of where the cursor is drifts away from where you actually clicked.
+    # Clicks still land somewhere, so it looks like it works -- but press,
+    # move, release arrives at three inconsistent places and every DRAG fails:
+    # no moving a window, no resizing, no text selection, no menu drag.
+    #
+    # A usb-tablet is absolute, so VNC coordinates map through 1:1 and the
+    # guest pointer is exactly where the browser pointer is.
+    dev = ["-device", "qemu-xhci,id=usb",
+           "-device", "usb-tablet,bus=usb.0"]
     if mode == "virtio":
-        return ["-device", "virtio-vga"]
-    return ["-device", "VGA,vgamem_mb=32"]
+        return ["-device", "virtio-vga"] + dev
+    return ["-device", "VGA,vgamem_mb=32"] + dev
 
 
 def _qemu_argv(rec: dict) -> list[str]:

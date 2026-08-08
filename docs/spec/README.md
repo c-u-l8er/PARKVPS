@@ -292,10 +292,69 @@ gettytab entry, so the serial console keeps a normal login) and starts X from
 getty would autologin and retry, and the only symptom of the resulting boot loop
 would be a flickering black screen.
 
-**It costs 4.48 GB** against the server image's 364 MB: 4.1 GB of that is
+**It costs 4.92 GB** against the server image's 364 MB. Most of that is
 `/usr/local`, because `xorg-minimal` pulls Mesa which on FreeBSD pulls LLVM for
-software rasterisation. That is the price of a desktop here and it is not yet
+software rasterisation; Firefox and the fonts add ~450 MB on top. Not yet
 optimised.
+
+#### Two things that are not optional, and both looked like something else
+
+**Fonts.** `xorg-minimal` installs the font *libraries* — freetype, fontconfig,
+libXft — and **zero font files**. `fc-list` returns 0 on a fresh image. The
+damage is far worse than missing text:
+
+- icewm draws menus, titles and the taskbar as blank strips, icons only;
+- **icewm also stops moving windows.** Press, drag, release moved a window by
+  exactly its decoration offset (+4, +24) and no further, at any drag distance.
+  That reads as "click and drag is broken" and sent me through noVNC, the
+  WebSocket proxy, the pointer device, X input and XTEST before the cause turned
+  out to be a missing font;
+- fluxbox refuses to start at all: `Failed to load default value 'fixed'`.
+
+`font-misc-misc` provides the core `fixed` a WM falls back to; `dejavu` is what
+fontconfig resolves `sans-serif` to. Both, plus core `FontPath` entries in
+`xorg.conf.d`, plus a firstboot `fc-cache`. **Verified after the fix: a drag of
+(+400, +190) moved the window exactly (+400, +190).**
+
+**A USB tablet.** VNC speaks *absolute* pointer positions. With only the default
+PS/2 mouse, QEMU converts them to relative motion and the guest cursor drifts
+away from where you actually clicked — press, move and release land in three
+inconsistent places, so every drag fails even once the WM is healthy. Adding
+`qemu-xhci` + `usb-tablet` made it exact: a pointer driven to a client position
+mapping to guest (721,485) reported `x:720 y:484` via `xdotool getmouselocation`.
+
+The isolating measurement worth reusing: `xev` on **its own window** (which gets
+an implicit grab on button press) counted 6 MotionNotify events, all with
+`state 0x100`, during a drag. That proved X, libinput, the tablet, the proxy and
+noVNC were all correct and the fault was above them, in the WM.
+
+#### Getting the keyboard back
+
+Once the canvas has focus, noVNC forwards **every** keystroke to the guest —
+Escape included, which is what RAVIO uses for "back to the road". So from inside
+a machine tab no key reaches the page around it. Both the console and the
+desktop view listen in the **capture phase** (or the chord is swallowed before
+they see it) for **Ctrl+Alt+Shift+Esc**, blur the guest, take focus, and
+`postMessage` a release to the parent, which RAVIO validates by origin. There is
+also a visible `⎋ RELEASE` button, because a chord nobody can discover is not an
+escape hatch.
+
+Not Esc+CapsLock, which was the suggestion: CapsLock is a *lock*, not a
+modifier, so "Escape while CapsLock is on" silently steals Escape from vi for as
+long as the light is on and the browser cannot show you that it is.
+`RELEASE_ON_CAPSLOCK` in `desktop.html` turns it on anyway — one line.
+
+#### Browser
+
+Firefox is in the image and renders real sites, video included. Lighter swaps
+that exist here: `netsurf` (4.6 MB, own engine, weak JS), `dillo` (1.7 MB, no
+JS), `badwolf`/`luakit` (WebKitGTK). One line in `PORT_PKGS`.
+
+**Unexplained:** a freshly booted instance's Firefox opened one of the
+operator's own sites on first launch. The image carries no Mozilla profile, no
+`distribution/policies.json` and no `browser.startup.homepage` pref — all three
+checked and absent — so this is recorded as an open question rather than
+explained away.
 
 ### Three defects this work exposed, all worth generalising
 

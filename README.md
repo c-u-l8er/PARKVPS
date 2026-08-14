@@ -12,6 +12,20 @@ python3 vpsd/vps.py ssh web1 -- uname -a
 python3 vpsd/api.py --port 8905         # fleet UI + web console at :8905
 ```
 
+A graphical guest can be watched and driven without a browser and without
+anything running inside it, because QEMU will do both:
+
+```bash
+python3 vpsd/vps.py screenshot tr4 /tmp/g.ppm   # the framebuffer, as QEMU sees it
+python3 vpsd/vps.py type tr4 driver @tab driver @ret   # log in at the greeter
+python3 vpsd/vps.py click tr4 640 400           # absolute tablet, so screenshot px == click px
+```
+
+That pair reaches what ssh cannot: the display manager before anyone has logged
+in, a session that failed to start, a boot menu, single-user mode. `ssh` tells
+you what a shell says is true; `screenshot` shows you the screen. QEMU writes
+PPM — `magick /tmp/g.ppm /tmp/g.png` if you want to look at it.
+
 It builds nothing. The images it runs come from
 [T&R](https://github.com/c-u-l8er/travel-and-rrabbit), which is the distro; this
 is the thing that runs it. The two do not import each other.

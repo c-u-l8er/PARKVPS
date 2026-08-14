@@ -35,6 +35,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -795,6 +796,121 @@ def cmd_console(a) -> int:
         ["socat", "-,raw,echo=0,escape=0x1d", f"unix-connect:{sock}"])
 
 
+def cmd_screenshot(a) -> int:
+    """Write the guest's framebuffer to a file, through QEMU rather than through
+    anything running inside the guest.
+
+    This is the honest way to see a graphical guest. ssh shows you what a shell
+    says is true; this shows you the screen -- the greeter before anyone has
+    logged in, a session that failed to start, an X server that came up on the
+    wrong VT. All of those are invisible to `ssh` and obvious here.
+
+    QEMU writes PPM. Convert if you want something a viewer will open:
+
+        vps.py screenshot tr4 /tmp/g.ppm && magick /tmp/g.ppm /tmp/g.png
+
+    The path is resolved by the QEMU PROCESS, not by this one -- an instance on
+    another machine writes there, not here."""
+    out = Path(a.out).expanduser()
+    qmp(a.name, "screendump", filename=str(out.resolve()))
+    print(out)
+    return 0
+
+
+# US-layout qcodes, because QEMU sends KEYS and not characters. Anything not
+# here is refused by name rather than silently dropped: a login typed with a
+# character missing looks exactly like a wrong password.
+_QCODE_NAMED = {
+    " ": "spc", "\t": "tab", "\n": "ret", "-": "minus", "=": "equal",
+    ".": "dot", "/": "slash", ",": "comma", ";": "semicolon",
+    "'": "apostrophe", "[": "bracket_left", "]": "bracket_right",
+    "\\": "backslash", "`": "grave_accent",
+}
+_QCODE_SHIFTED = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+    "*": "8", "(": "9", ")": "0", "_": "minus", "+": "equal", ":": "semicolon",
+    '"': "apostrophe", "<": "comma", ">": "dot", "?": "slash", "~": "grave_accent",
+    "{": "bracket_left", "}": "bracket_right", "|": "backslash",
+}
+
+
+def _qcodes_for(ch: str) -> list[str]:
+    if ch.isupper():
+        return ["shift", ch.lower()]
+    if ch in _QCODE_SHIFTED:
+        return ["shift", _QCODE_SHIFTED[ch]]
+    if ch in _QCODE_NAMED:
+        return [_QCODE_NAMED[ch]]
+    if ch.isalnum():
+        return [ch]
+    raise VpsError(f"no qcode for {ch!r} -- add it to _QCODE_NAMED/_QCODE_SHIFTED")
+
+
+def cmd_type(a) -> int:
+    """Type at the guest's virtual keyboard, through QEMU.
+
+    The counterpart to `screenshot`, and it reaches the same places ssh cannot:
+    a display-manager greeter, a boot menu, a single-user prompt. A bare word is
+    typed; a word beginning with `@` is one key by name, so a login is:
+
+        vps.py type tr4 driver @tab driver @ret
+
+    Keys are US-layout qcodes (`@ret`, `@tab`, `@esc`, `@f2`, `@up`).
+    Combinations use `+`: `@ctrl+alt+f2`."""
+    for token in a.keys:
+        if token.startswith("@"):
+            combo = token[1:].split("+")
+            qmp(a.name, "send-key", keys=[{"type": "qcode", "data": k} for k in combo])
+            time.sleep(a.delay)
+            continue
+        for ch in token:
+            qmp(a.name, "send-key",
+                keys=[{"type": "qcode", "data": k} for k in _qcodes_for(ch)])
+            time.sleep(a.delay)
+    return 0
+
+
+def _framebuffer_size(name: str) -> tuple[int, int]:
+    """Ask the guest how big its screen is, by taking a picture of it.
+
+    QMP has no "what resolution is the display" for the plain VGA path, and
+    guessing is worse than a throwaway capture: a click sent against the wrong
+    size lands somewhere else entirely and looks like the guest ignoring it."""
+    tmp = Path(tempfile.gettempdir()) / f"parkvps-{name}-size.ppm"
+    qmp(name, "screendump", filename=str(tmp))
+    with open(tmp, "rb") as f:
+        head = f.read(64).split()
+    with contextlib.suppress(OSError):
+        tmp.unlink()
+    if len(head) < 3 or head[0] != b"P6":
+        raise VpsError(f"{name}: unreadable framebuffer header")
+    return int(head[1]), int(head[2])
+
+
+def cmd_click(a) -> int:
+    """Click at a pixel, through the guest's virtual tablet.
+
+    The tablet is ABSOLUTE (`usb-tablet`, see the graphics devices), so a pixel
+    on the screenshot is a pixel here -- no pointer warping, no accumulated
+    relative drift. Take a `screenshot`, read the coordinate off it, click it.
+
+    QEMU's axis range is 0..32767 across the screen whatever the resolution is,
+    which is why the size has to be known before the scale can be right."""
+    w, h = (a.size and tuple(int(v) for v in a.size.split("x"))) or _framebuffer_size(a.name)
+    ax = round(a.x / max(1, w - 1) * 32767)
+    ay = round(a.y / max(1, h - 1) * 32767)
+    move = [{"type": "abs", "data": {"axis": "x", "value": ax}},
+            {"type": "abs", "data": {"axis": "y", "value": ay}}]
+    qmp(a.name, "input-send-event", events=move)
+    time.sleep(a.settle)
+    qmp(a.name, "input-send-event",
+        events=[{"type": "btn", "data": {"down": True, "button": a.button}}])
+    time.sleep(0.05)
+    qmp(a.name, "input-send-event",
+        events=[{"type": "btn", "data": {"down": False, "button": a.button}}])
+    return 0
+
+
 def cmd_ssh(a) -> int:
     rec = load(a.name)
     argv = [
@@ -853,6 +969,27 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("status"); s.add_argument("name"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("console"); s.add_argument("name"); s.set_defaults(fn=cmd_console)
+
+    s = sub.add_parser("screenshot", help="write the guest framebuffer to a PPM")
+    s.add_argument("name")
+    s.add_argument("out", help="destination path, resolved by the QEMU process")
+    s.set_defaults(fn=cmd_screenshot)
+
+    s = sub.add_parser("type", help="type at the guest's virtual keyboard")
+    s.add_argument("name")
+    s.add_argument("keys", nargs="+", help="words to type; @name for one key, @a+b for a combo")
+    s.add_argument("--delay", type=float, default=0.06, help="seconds between keys")
+    s.set_defaults(fn=cmd_type)
+
+    s = sub.add_parser("click", help="click a pixel via the guest's absolute tablet")
+    s.add_argument("name")
+    s.add_argument("x", type=int)
+    s.add_argument("y", type=int)
+    s.add_argument("--button", default="left", choices=("left", "right", "middle"))
+    s.add_argument("--size", help="WxH of the guest screen; measured if omitted")
+    s.add_argument("--settle", type=float, default=0.15,
+                   help="seconds between the move and the press, for hover states")
+    s.set_defaults(fn=cmd_click)
 
     s = sub.add_parser("ssh")
     s.add_argument("name")

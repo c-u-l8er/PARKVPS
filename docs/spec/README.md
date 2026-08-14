@@ -507,3 +507,25 @@ answer it would have got. Verified: `stty size` → `24 80`.
 - **The name `T&R` is a placeholder.** Rename it in `tandr.conf` and the
   image, hostname, MOTD and artifact name all follow.
 - **The golden image is built from `quarterly`**, not `latest`.
+
+### 28.5 The image has no compiler, and that is the right answer
+
+First build attempt: `No CMAKE_C_COMPILER could be found`. The T&R image is
+pkgbase and minimal, and ships **no toolchain at all** — deliberately. This is
+the same constraint `ic32` already lives under: it is C, it is compiled on the
+FreeBSD **builder** guest, and the image ships a binary.
+
+So the addon follows that pattern rather than fighting it, and the split is:
+
+| built on the builder | shipped in the image |
+|---|---|
+| clang, cmake, ninja, greenfield source | `libproxy-encoding.so` + the `.node` addons |
+| | `gstreamer1`, `gstreamer1-plugins`, `-plugins-gl`, `-plugins-x264`, `mesa-dri`, `node24` |
+
+Which is better for the download than it sounds: the runtime set is what costs
+image size, and no user ever needs the 1 GB of LLVM.
+
+Note the pkg repo here is FreeBSD's **quarterly** branch and carries no
+`FreeBSD-clang` (pkgbase sets live in a separate `FreeBSD-base` repo). The ports
+compilers available are `llvm19`…`llvm22` and `gcc15`…`gcc17`; `llvm19-lite` is
+the smallest thing that can do this job.
